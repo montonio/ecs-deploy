@@ -520,8 +520,8 @@ def diff(task, revision_a, revision_b, region, access_key_id, secret_access_key,
         exit(1)
 
 
-def wait_for_finish(action, task_definition, timeout, title, success_message, failure_message,
-                    ignore_warnings, sleep_time=1):
+def wait_for_finish(action, timeout, title, success_message, failure_message,
+                    ignore_warnings, sleep_time=1, task_definition=None):
     click.secho(title)
     start_timestamp = datetime.now()
     waiting_timeout = datetime.now() + timedelta(seconds=timeout)
@@ -556,14 +556,15 @@ def wait_for_finish(action, task_definition, timeout, title, success_message, fa
         timeout=waiting
     )
 
-    deployed_tasked_definition = action.get_current_task_definition(service)
+    if task_definition:
+        deployed_tasked_definition = action.get_current_task_definition(service)
 
-    if deployed_tasked_definition.family_revision != task_definition.family_revision:
-        failure_message += (
-            ' due to active task definition %s not matching expected task definition %s.'
-            % (deployed_tasked_definition.family_revision, task_definition.family_revision)
-        )
-        raise TaskPlacementError(failure_message)
+        if deployed_tasked_definition.family_revision != task_definition.family_revision:
+            failure_message += (
+                ' due to active task definition %s not matching expected task definition %s.'
+                % (deployed_tasked_definition.family_revision, task_definition.family_revision)
+            )
+            raise TaskPlacementError(failure_message)
 
     click.secho('\n%s' % success_message, fg='green')
     click.secho('Duration: %s sec\n' % (datetime.now() - start_timestamp).seconds)
