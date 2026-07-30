@@ -322,6 +322,68 @@ PAYLOAD_SERVICE_WITH_ERRORS = {
     u'events': PAYLOAD_EVENTS
 }
 
+SERVICE_DEPLOYMENT_ARN = u'arn:aws:ecs:eu-central-1:123456789012:service-deployment/%s/%s/8mS4sWL' % (
+    CLUSTER_NAME, SERVICE_NAME
+)
+# The service revision id matches the deployment id in PAYLOAD_DEPLOYMENTS,
+# which is how a service deployment is tied to a DescribeServices deployment.
+SERVICE_REVISION_ID = u'0000000000000000002'
+SERVICE_REVISION_ARN = u'arn:aws:ecs:eu-central-1:123456789012:service-revision/%s/%s/%s' % (
+    CLUSTER_NAME, SERVICE_NAME, SERVICE_REVISION_ID
+)
+PREVIOUS_SERVICE_REVISION_ARN = u'arn:aws:ecs:eu-central-1:123456789012:service-revision/%s/%s/%s' % (
+    CLUSTER_NAME, SERVICE_NAME, u'0000000000000000001'
+)
+
+PAYLOAD_SERVICE_DEPLOYMENT_SUCCESSFUL = {
+    u'serviceDeploymentArn': SERVICE_DEPLOYMENT_ARN,
+    u'status': u'SUCCESSFUL',
+    u'createdAt': datetime(2016, 3, 11, 12, 0, 0, 000000, tzinfo=tzlocal()),
+    u'finishedAt': datetime(2016, 3, 11, 12, 3, 0, 000000, tzinfo=tzlocal()),
+    u'targetServiceRevision': {u'arn': SERVICE_REVISION_ARN},
+    u'deploymentCircuitBreaker': {
+        u'status': u'MONITORING_COMPLETE',
+        u'failureCount': 0,
+        u'threshold': 3,
+    },
+}
+
+PAYLOAD_SERVICE_DEPLOYMENT_IN_PROGRESS = {
+    u'serviceDeploymentArn': SERVICE_DEPLOYMENT_ARN,
+    u'status': u'IN_PROGRESS',
+    u'createdAt': datetime(2016, 3, 11, 12, 0, 0, 000000, tzinfo=tzlocal()),
+    u'targetServiceRevision': {u'arn': SERVICE_REVISION_ARN},
+    u'deploymentCircuitBreaker': {
+        u'status': u'MONITORING',
+        u'failureCount': 0,
+        u'threshold': 3,
+    },
+}
+
+PAYLOAD_SERVICE_DEPLOYMENT_ROLLBACK_SUCCESSFUL = {
+    u'serviceDeploymentArn': SERVICE_DEPLOYMENT_ARN,
+    u'status': u'ROLLBACK_SUCCESSFUL',
+    u'statusReason': u'ECS deployment circuit breaker: task failed to start.',
+    u'createdAt': datetime(2016, 3, 11, 12, 0, 0, 000000, tzinfo=tzlocal()),
+    u'finishedAt': datetime(2016, 3, 11, 12, 3, 0, 000000, tzinfo=tzlocal()),
+    u'targetServiceRevision': {u'arn': SERVICE_REVISION_ARN},
+    u'deploymentCircuitBreaker': {
+        u'status': u'TRIGGERED',
+        u'failureCount': 3,
+        u'threshold': 3,
+    },
+}
+
+# ECS creates the service deployment a few seconds after the deployment shows
+# up in DescribeServices, so at first only the previous one is listed.
+PAYLOAD_SERVICE_DEPLOYMENT_PREVIOUS = {
+    u'serviceDeploymentArn': SERVICE_DEPLOYMENT_ARN + u'-previous',
+    u'status': u'SUCCESSFUL',
+    u'createdAt': datetime(2016, 3, 10, 12, 0, 0, 000000, tzinfo=tzlocal()),
+    u'finishedAt': datetime(2016, 3, 10, 12, 3, 0, 000000, tzinfo=tzlocal()),
+    u'targetServiceRevision': {u'arn': PREVIOUS_SERVICE_REVISION_ARN},
+}
+
 PAYLOAD_SERVICE_IN_PROGRESS = {
     u'serviceName': SERVICE_NAME,
     u'desiredCount': DESIRED_COUNT,
@@ -1619,13 +1681,63 @@ def test_is_deployed(client, service_in_progress_single_deployment):
 
 
 @patch.object(EcsClient, '__init__')
-def test_is_deployed_when_rollout_completed(client, service):
-    # ECS reports the rollout as COMPLETED while the old deployment is still
-    # draining. That is good enough - do not wait for the old tasks to stop.
+def test_is_deployed_when_service_deployment_successful(client, service):
+    # The service deployment reaches a terminal state while the old tasks are
+    # still shutting down. Do not wait for them.
+    client.describe_service_deployments.return_value = [PAYLOAD_SERVICE_DEPLOYMENT_SUCCESSFUL]
     action = EcsAction(client, CLUSTER_NAME, SERVICE_NAME)
 
     assert action.is_deployed(service) is True
     client.list_tasks.assert_not_called()
+
+
+@patch.object(EcsClient, '__init__')
+def test_is_not_deployed_while_service_deployment_in_progress(client, service):
+    client.describe_service_deployments.return_value = [PAYLOAD_SERVICE_DEPLOYMENT_IN_PROGRESS]
+    action = EcsAction(client, CLUSTER_NAME, SERVICE_NAME)
+
+    assert action.is_deployed(service) is False
+    client.list_tasks.assert_not_called()
+
+
+@patch.object(EcsClient, '__init__')
+def test_is_deployed_when_service_deployment_rolled_back(client, service):
+    # A rollback is terminal too: waiting is over. wait_for_finish then fails
+    # the deployment because the active task definition is not the expected one.
+    client.describe_service_deployments.return_value = [PAYLOAD_SERVICE_DEPLOYMENT_ROLLBACK_SUCCESSFUL]
+    action = EcsAction(client, CLUSTER_NAME, SERVICE_NAME)
+
+    assert action.is_deployed(service) is True
+
+
+@patch.object(EcsClient, '__init__')
+def test_is_not_deployed_before_service_deployment_exists(client, service):
+    # ECS has not created the service deployment for this rollout yet, so only
+    # the previous - already successful - one is listed. Keep waiting instead of
+    # mistaking it for this deployment.
+    client.describe_service_deployments.return_value = [PAYLOAD_SERVICE_DEPLOYMENT_PREVIOUS]
+    client.list_tasks.return_value = RESPONSE_LIST_TASKS_0
+    action = EcsAction(client, CLUSTER_NAME, SERVICE_NAME)
+
+    assert action.get_service_deployment(service) is None
+    assert action.is_deployed(service) is False
+
+
+@patch.object(EcsClient, '__init__')
+def test_is_deployed_falls_back_without_service_deployment(client, service_in_progress_single_deployment):
+    # Services that have never been deployed since AWS introduced the service
+    # deployment APIs report nothing, so the task based checks still apply.
+    service = service_in_progress_single_deployment
+    client.describe_service_deployments.return_value = []
+    client.list_tasks.return_value = RESPONSE_LIST_TASKS_1
+    client.describe_tasks.return_value = RESPONSE_DESCRIBE_TASKS
+    action = EcsAction(client, CLUSTER_NAME, SERVICE_NAME)
+
+    assert action.is_deployed(service) is True
+    client.list_tasks.assert_called_once_with(
+        cluster_name=service.cluster,
+        service_name=service.name
+    )
 
 
 @patch.object(EcsClient, '__init__')
@@ -1904,6 +2016,11 @@ class EcsTestClient(object):
             ],
             u"failures": []
         }
+
+    def describe_service_deployments(self, cluster_name, service_name, limit=5):
+        if self.wait_until > datetime.now():
+            return [deepcopy(PAYLOAD_SERVICE_DEPLOYMENT_IN_PROGRESS)]
+        return [deepcopy(PAYLOAD_SERVICE_DEPLOYMENT_SUCCESSFUL)]
 
     def describe_task_definition(self, task_definition_arn):
         if not self.access_key_id or not self.secret_access_key:
