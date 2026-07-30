@@ -112,33 +112,6 @@ class EcsClient(object):
     def describe_tasks(self, cluster_name, task_arns):
         return self.boto.describe_tasks(cluster=cluster_name, tasks=task_arns)
 
-    def describe_service_deployments(self, cluster_name, service_name, limit=5):
-        """Return the most recent service deployments of a service.
-
-        This uses the ListServiceDeployments/DescribeServiceDeployments APIs,
-        which report the same deployment lifecycle the ECS console shows.
-
-        Returns an empty list when the service has no service deployment yet,
-        which is the case for services that have not been deployed since AWS
-        introduced these APIs.
-        """
-        listed = self.boto.list_service_deployments(
-            cluster=cluster_name,
-            service=service_name,
-            maxResults=limit
-        )
-        arns = [
-            deployment[u'serviceDeploymentArn']
-            for deployment in listed.get(u'serviceDeployments', [])
-        ]
-        if not arns:
-            return []
-
-        described = self.boto.describe_service_deployments(
-            serviceDeploymentArns=arns
-        )
-        return described.get(u'serviceDeployments', [])
-
     def register_task_definition(self, family, containers, volumes, role_arn,
                                  execution_role_arn, runtime_platform, tags,
                                  cpu, memory,
@@ -259,54 +232,6 @@ class EcsDeployment(dict):
     @property
     def failed_tasks(self):
         return self.get(u'failedTasks', 0)
-
-    @property
-    def revision_id(self):
-        # 'ecs-svc/7746044128398050429' -> '7746044128398050429', which is the
-        # id of the service revision this deployment rolls out.
-        return self.get(u'id', u'').split(u'/')[-1]
-
-
-class EcsServiceDeployment(dict):
-    """A deployment as reported by the DescribeServiceDeployments API.
-
-    This is the lifecycle the ECS console shows. It reaches a terminal state as
-    soon as the new tasks are running and the deployment circuit breaker has
-    finished monitoring them, without waiting for the old tasks to stop.
-    """
-
-    STATUS_PENDING = u'PENDING'
-    STATUS_IN_PROGRESS = u'IN_PROGRESS'
-    STATUS_STOP_REQUESTED = u'STOP_REQUESTED'
-    STATUS_ROLLBACK_REQUESTED = u'ROLLBACK_REQUESTED'
-    STATUS_ROLLBACK_IN_PROGRESS = u'ROLLBACK_IN_PROGRESS'
-
-    PENDING_STATUSES = (
-        STATUS_PENDING,
-        STATUS_IN_PROGRESS,
-        STATUS_STOP_REQUESTED,
-        STATUS_ROLLBACK_REQUESTED,
-        STATUS_ROLLBACK_IN_PROGRESS,
-    )
-
-    @property
-    def status(self):
-        return self.get(u'status')
-
-    @property
-    def target_revision_id(self):
-        arn = self.get(u'targetServiceRevision', {}).get(u'arn', u'')
-        return arn.split(u'/')[-1]
-
-    @property
-    def is_running(self):
-        return self.status in self.PENDING_STATUSES
-
-    @property
-    def has_finished(self):
-        # Anything that is neither pending nor an unknown/absent status is
-        # terminal: SUCCESSFUL, STOPPED, ROLLBACK_SUCCESSFUL, ROLLBACK_FAILED.
-        return bool(self.status) and not self.is_running
 
 
 class EcsService(dict):
@@ -1398,30 +1323,6 @@ class EcsAction(object):
             service_definition=services_definition[u'services'][0]
         )
 
-    def get_service_deployment(self, service):
-        """Return the service deployment rolling out the service's primary
-        deployment, or None if ECS has not created it yet.
-
-        ECS creates the service deployment a few seconds after the primary
-        deployment appears in DescribeServices, so the newest one can still
-        belong to the previous deployment. Match on the revision id instead of
-        taking the newest, otherwise a finished earlier deployment would be
-        mistaken for this one.
-        """
-        revision_id = service.primary_deployment.revision_id
-        if not revision_id:
-            return None
-
-        service_deployments = self._client.describe_service_deployments(
-            cluster_name=self._cluster_name,
-            service_name=self._service_name
-        )
-        for service_deployment in service_deployments or []:
-            service_deployment = EcsServiceDeployment(service_deployment)
-            if service_deployment.target_revision_id == revision_id:
-                return service_deployment
-        return None
-
     def get_current_task_definition(self, service):
         return self.get_task_definition(service.task_definition)
 
@@ -1474,14 +1375,12 @@ class EcsAction(object):
             logger.warning('{} tasks failed to start'.format(service.primary_deployment.failed_tasks))
             self.FAILED_TASKS += 1
 
-        # Prefer the service deployment lifecycle, which is what the ECS
-        # console reports. It reaches a terminal state once the new tasks are
-        # running and the circuit breaker is done monitoring them, whereas the
-        # checks below additionally wait for every old task to stop - that adds
-        # minutes of task teardown that the deployment does not depend on.
-        service_deployment = self.get_service_deployment(service)
-        if service_deployment:
-            return service_deployment.has_finished
+        # ECS reports the rollout as completed once the new tasks are running
+        # and healthy. Old tasks may still be draining at that point, which can
+        # take several minutes (ALB deregistration delay + stopTimeout), so do
+        # not wait for them to disappear.
+        if service.primary_deployment.has_completed:
+            return True
 
         if len(service[u'deployments']) != 1:
             return False
