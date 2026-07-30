@@ -1375,6 +1375,13 @@ class EcsAction(object):
             logger.warning('{} tasks failed to start'.format(service.primary_deployment.failed_tasks))
             self.FAILED_TASKS += 1
 
+        # ECS reports the rollout as completed once the new tasks are running
+        # and healthy. Old tasks may still be draining at that point, which can
+        # take several minutes (ALB deregistration delay + stopTimeout), so do
+        # not wait for them to disappear.
+        if service.primary_deployment.has_completed:
+            return True
+
         if len(service[u'deployments']) != 1:
             return False
         running_tasks = self._client.list_tasks(

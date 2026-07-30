@@ -322,6 +322,22 @@ PAYLOAD_SERVICE_WITH_ERRORS = {
     u'events': PAYLOAD_EVENTS
 }
 
+PAYLOAD_SERVICE_IN_PROGRESS = {
+    u'serviceName': SERVICE_NAME,
+    u'desiredCount': DESIRED_COUNT,
+    u'taskDefinition': TASK_DEFINITION_ARN_1,
+    u'deployments': PAYLOAD_DEPLOYMENTS_IN_PROGRESS,
+    u'events': []
+}
+
+PAYLOAD_SERVICE_IN_PROGRESS_WITH_ERRORS = {
+    u'serviceName': SERVICE_NAME,
+    u'desiredCount': DESIRED_COUNT,
+    u'taskDefinition': TASK_DEFINITION_ARN_1,
+    u'deployments': PAYLOAD_DEPLOYMENTS_IN_PROGRESS,
+    u'events': PAYLOAD_EVENTS
+}
+
 PAYLOAD_SERVICE_WITHOUT_DEPLOYMENTS = {
     u'serviceName': SERVICE_NAME,
     u'desiredCount': DESIRED_COUNT,
@@ -431,6 +447,20 @@ def service():
 @pytest.fixture
 def service_with_errors():
     return EcsService(CLUSTER_NAME, deepcopy(PAYLOAD_SERVICE_WITH_ERRORS))
+
+
+@pytest.fixture
+def service_in_progress():
+    return EcsService(CLUSTER_NAME, deepcopy(PAYLOAD_SERVICE_IN_PROGRESS))
+
+
+@pytest.fixture
+def service_in_progress_single_deployment():
+    payload = deepcopy(PAYLOAD_SERVICE_IN_PROGRESS)
+    payload[u'deployments'] = [
+        d for d in payload[u'deployments'] if d[u'status'] == u'PRIMARY'
+    ]
+    return EcsService(CLUSTER_NAME, payload)
 
 
 @pytest.fixture
@@ -1573,7 +1603,8 @@ def test_update_service_with_force_new_deployment(client, service):
 
 
 @patch.object(EcsClient, '__init__')
-def test_is_deployed(client, service):
+def test_is_deployed(client, service_in_progress_single_deployment):
+    service = service_in_progress_single_deployment
     client.list_tasks.return_value = RESPONSE_LIST_TASKS_1
     client.describe_tasks.return_value = RESPONSE_DESCRIBE_TASKS
 
@@ -1588,9 +1619,18 @@ def test_is_deployed(client, service):
 
 
 @patch.object(EcsClient, '__init__')
-def test_is_not_deployed_with_more_than_one_deployment(client, service):
-    service['deployments'].append(service['deployments'][0])
+def test_is_deployed_when_rollout_completed(client, service):
+    # ECS reports the rollout as COMPLETED while the old deployment is still
+    # draining. That is good enough - do not wait for the old tasks to stop.
+    action = EcsAction(client, CLUSTER_NAME, SERVICE_NAME)
 
+    assert action.is_deployed(service) is True
+    client.list_tasks.assert_not_called()
+
+
+@patch.object(EcsClient, '__init__')
+def test_is_not_deployed_with_more_than_one_deployment(client, service_in_progress):
+    service = service_in_progress
     client.list_tasks.return_value = RESPONSE_LIST_TASKS_1
     client.describe_tasks.return_value = RESPONSE_DESCRIBE_TASKS
 
@@ -1601,7 +1641,8 @@ def test_is_not_deployed_with_more_than_one_deployment(client, service):
 
 
 @patch.object(EcsClient, '__init__')
-def test_is_deployed_if_no_tasks_should_be_running(client, service):
+def test_is_deployed_if_no_tasks_should_be_running(client, service_in_progress_single_deployment):
+    service = service_in_progress_single_deployment
     client.list_tasks.return_value = RESPONSE_LIST_TASKS_0
     action = EcsAction(client, CLUSTER_NAME, SERVICE_NAME)
     service[u'desiredCount'] = 0
@@ -1610,10 +1651,10 @@ def test_is_deployed_if_no_tasks_should_be_running(client, service):
 
 
 @patch.object(EcsClient, '__init__')
-def test_is_not_deployed_if_no_tasks_running(client, service):
+def test_is_not_deployed_if_no_tasks_running(client, service_in_progress_single_deployment):
     client.list_tasks.return_value = RESPONSE_LIST_TASKS_0
     action = EcsAction(client, CLUSTER_NAME, SERVICE_NAME)
-    is_deployed = action.is_deployed(service)
+    is_deployed = action.is_deployed(service_in_progress_single_deployment)
     assert is_deployed is False
 
 
@@ -1846,13 +1887,21 @@ class EcsTestClient(object):
             raise ClientError(error_response, u'DescribeServices')
         if service_name != u'test-service':
             return {u'services': []}
+        # While waiting, ECS still reports the rollout as IN_PROGRESS. Only once
+        # the wait is over does it flip to COMPLETED.
+        in_progress = self.wait_until > datetime.now()
         if self.deployment_errors:
             return {
-                u"services": [PAYLOAD_SERVICE_WITH_ERRORS],
+                u"services": [
+                    PAYLOAD_SERVICE_IN_PROGRESS_WITH_ERRORS if in_progress
+                    else PAYLOAD_SERVICE_WITH_ERRORS
+                ],
                 u"failures": []
             }
         return {
-            u"services": [PAYLOAD_SERVICE],
+            u"services": [
+                PAYLOAD_SERVICE_IN_PROGRESS if in_progress else PAYLOAD_SERVICE
+            ],
             u"failures": []
         }
 
